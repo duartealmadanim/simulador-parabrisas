@@ -1,0 +1,574 @@
+
+import streamlit as st
+import numpy as np
+import pandas as pd
+import plotly.graph_objects as go
+from plotly.subplots import make_subplots
+
+# ==============================================================================
+# CONFIGURAÇÃO DA PÁGINA
+# ==============================================================================
+st.set_page_config(
+    page_title="Simulador 1D: Formação de Gelo no Para-Brisas",
+    page_icon="❄️",
+    layout="wide"
+)
+
+st.title("❄️ Modelação 1D de Transferência de Calor e Massa: Formação de Gelo no Para-Brisas")
+st.markdown(
+    """
+    **Questão de Investigação:** *Em quanto tempo se inicia a formação de geada/gelo na superfície exterior 
+    do para-brisas de um veículo estacionado durante a noite, e como variam a espessura de gelo e a 
+    temperatura do vidro com a temperatura exterior, humidade relativa, velocidade do vento e ventilação interior?*
+    """
+)
+
+# ==============================================================================
+# FUNÇÕES TERMODINÂMICAS E DE TRANSPORTE (CORRELAÇÕES FÍSICAS)
+# ==============================================================================
+def saturation_vapor_pressure(T_celsius: float) -> float:
+    """
+    Pressão de vapor de saturação (Pa) sobre água líquida (T >= 0°C) ou gelo (T < 0°C).
+    Equação de Magnus-Tetens / Buck.
+    """
+    if T_celsius >= 0.0:
+        return 611.21 * np.exp((18.678 - T_celsius / 234.5) * (T_celsius / (257.14 + T_celsius)))
+    else:
+        return 611.15 * np.exp((23.036 - T_celsius / 333.7) * (T_celsius / (279.82 + T_celsius)))
+
+def dew_or_frost_point(T_celsius: float, RH_percent: float) -> float:
+    """Calcula a temperatura de orvalho / ponto de geada (°C) por inversão numérica simples."""
+    Pv = (RH_percent / 100.0) * saturation_vapor_pressure(T_celsius)
+    T_grid = np.linspace(-40.0, 40.0, 8001)
+    Psat_grid = np.array([saturation_vapor_pressure(t) for t in T_grid])
+    idx = np.argmin(np.abs(Psat_grid - Pv))
+    return float(T_grid[idx])
+
+def convective_coefficients(wind_speed_ms: float):
+    """
+    Coeficiente de convecção exterior h_out (W/m²·K) para placa plana / para-brisas
+    (correlação de McAdams / Jurges para escoamento exterior) e coeficiente de transferência
+    de massa h_m (m/s) via Analogia de Chilton-Colburn (Lewis number Le ≈ 0.85).
+    """
+    if wind_speed_ms <= 5.0:
+        h_out = 5.7 + 3.8 * wind_speed_ms
+    else:
+        h_out = 7.2 * (wind_speed_ms ** 0.78)
+    
+    # Propriedades médias do ar a ~0°C
+    rho_air = 1.29       # kg/m³
+    cp_air = 1006.0      # J/(kg·K)
+    Le = 0.85            # Número de Lewis para vapor de água no ar
+    h_m = h_out / (rho_air * cp_air * (Le ** (2.0 / 3.0)))
+    return h_out, h_m
+
+# ==============================================================================
+# SOLVER NUMÉRICO 1D (DIFERENÇAS FINITAS EXPLÍCITAS ACOPLADAS)
+# ==============================================================================
+def run_windshield_simulation(
+    T_out: float,
+    RH_out: float,
+    wind_ms: float,
+    T_in: float,
+    h_in: float,
+    T_init: float,
+    L_glass_mm: float,
+    sky_cooling_W: float,
+    duration_min: float,
+    Nx: int = 25
+):
+    # Propriedades físicas do vidro laminado automóvel
+    k_g = 0.96           # Condutividade térmica (W/m·K)
+    rho_g = 2500.0       # Densidade (kg/m³)
+    cp_g = 840.0         # Calor específico (J/kg·K)
+    alpha_g = k_g / (rho_g * cp_g)  # Difusividade térmica (m²/s)
+
+    # Propriedades do gelo / geada e vapor de água
+    rho_ice = 500.0      # Densidade típica de geada compacta no vidro (kg/m³)
+    L_sub = 2.834e6      # Entalpia de sublimação/deposição do gelo (J/kg)
+    L_cond = 2.501e6     # Entalpia de condensação (J/kg)
+    R_v = 461.5          # Constante específica do vapor de água (J/kg·K)
+
+    L = L_glass_mm / 1000.0
+    dx = L / (Nx - 1)
+    h_out, h_m = convective_coefficients(wind_ms)
+
+    # Passo de tempo automático garantindo estabilidade numérica (Critério de Fourier/Biot)
+    Bi_max = max(h_in, h_out) * dx / k_g
+    dt_crit = 0.45 * (dx ** 2) / (alpha_g * (1.0 + Bi_max))
+    dt = min(dt_crit, 0.5)  # Máximo 0.5 s para elevada precisão temporal
+
+    total_seconds = duration_min * 60.0
+    n_steps = int(np.ceil(total_seconds / dt))
+    dt = total_seconds / n_steps
+
+    # Condição inicial uniforme no vidro
+    T = np.full(Nx, T_init, dtype=float)
+    ice_mass_gm2 = 0.0     # Massa acumulada de gelo (g/m²)
+    liquid_mass_gm2 = 0.0  # Massa acumulada de orvalho líquido (g/m²)
+
+    # Pressão parcial de vapor no ambiente exterior (Pa)
+    Pv_out = (RH_out / 100.0) * saturation_vapor_pressure(T_out)
+    T_frost_pt = dew_or_frost_point(T_out, RH_out)
+
+    # Arrays para guardar resultados a cada ~15 segundos
+    save_every = max(1, int(round(15.0 / dt)))
+    time_min_hist = []
+    T_out_surf_hist = []
+    T_in_surf_hist = []
+    T_mid_hist = []
+    ice_thick_um_hist = []
+    ice_mass_hist = []
+    m_flux_hist = []
+    profiles_dict = {}  # Perfis espaciais T(x) em instantes-chave
+
+    snapshot_times = [0.0, 0.25 * duration_min, 0.5 * duration_min, 1.0 * duration_min]
+    saved_snaps = set()
+
+    time_to_ice_min = None
+
+    for step in range(n_steps + 1):
+        t_sec = step * dt
+        t_min = t_sec / 60.0
+
+        T_s_in = T[0]
+        T_s_out = T[-1]
+
+        # Transferência de massa na superfície exterior (x = L)
+        Psat_surf = saturation_vapor_pressure(T_s_out)
+        T_out_K = T_out + 273.15
+        T_surf_K = T_s_out + 273.15
+
+        rho_v_out = Pv_out / (R_v * T_out_K)
+        rho_v_surf = Psat_surf / (R_v * T_surf_K)
+
+        # Fluxo mássico de deposição/condensação (kg/m²·s)
+        if rho_v_out > rho_v_surf:
+            m_flux = h_m * (rho_v_out - rho_v_surf)
+        else:
+            # Sublimação / evaporação se já existir gelo ou orvalho acumulado
+            if (T_s_out < 0.0 and ice_mass_gm2 > 0.0) or (T_s_out >= 0.0 and liquid_mass_gm2 > 0.0):
+                m_flux = h_m * (rho_v_out - rho_v_surf)
+            else:
+                m_flux = 0.0
+
+        # Calor latente associado à mudança de fase na superfície exterior (W/m²)
+        if T_s_out < 0.0:
+            q_latent = m_flux * L_sub
+        else:
+            q_latent = m_flux * L_cond
+
+        # Guardar histórico
+        if step % save_every == 0 or step == n_steps:
+            time_min_hist.append(t_min)
+            T_out_surf_hist.append(T_s_out)
+            T_in_surf_hist.append(T_s_in)
+            T_mid_hist.append(T[Nx // 2])
+            ice_thick_um = (ice_mass_gm2 / 1000.0) / rho_ice * 1e6  # micrometros (µm)
+            ice_thick_um_hist.append(ice_thick_um)
+            ice_mass_hist.append(ice_mass_gm2)
+            m_flux_hist.append(m_flux * 3600.0 * 1000.0)  # g/(m²·h)
+
+        # Guardar perfis espaciais T(x)
+        for idx_s, target_t in enumerate(snapshot_times):
+            if idx_s not in saved_snaps and t_min >= target_t - 1e-6:
+                profiles_dict[f"t = {t_min:.1f} min"] = T.copy()
+                saved_snaps.add(idx_s)
+
+        if step == n_steps:
+            break
+
+        # Avanço temporal (Diferenças Finitas Explícitas com Balanço de Energia nos Nós de Fronteira)
+        T_new = T.copy()
+
+        # Nós interiores (1 a Nx-2)
+        T_new[1:-1] = T[1:-1] + alpha_g * (dt / (dx ** 2)) * (T[2:] - 2.0 * T[1:-1] + T[:-2])
+
+        # Nó de fronteira interior (x = 0, meio volume de controlo dx/2)
+        q_conv_in = h_in * (T_in - T[0])
+        q_cond_in = k_g * (T[1] - T[0]) / dx
+        T_new[0] = T[0] + (dt / (rho_g * cp_g * (dx / 2.0))) * (q_conv_in + q_cond_in)
+
+        # Nó de fronteira exterior (x = L, meio volume de controlo dx/2)
+        q_conv_out = h_out * (T_out - T[-1])
+        q_cond_out = k_g * (T[-2] - T[-1]) / dx
+        # sky_cooling_W representa perda líquida radiativa para o céu noturno (W/m²)
+        q_net_out = q_conv_out + q_cond_out - sky_cooling_W + q_latent
+        T_new[-1] = T[-1] + (dt / (rho_g * cp_g * (dx / 2.0))) * q_net_out
+
+        # Atualização da massa acumulada na superfície
+        if T_s_out < 0.0:
+            # Se havia orvalho líquido e arrefeceu abaixo de 0°C, congela imediatamente
+            if liquid_mass_gm2 > 0.0:
+                ice_mass_gm2 += liquid_mass_gm2
+                liquid_mass_gm2 = 0.0
+            ice_mass_gm2 = max(0.0, ice_mass_gm2 + m_flux * 1000.0 * dt)
+            if ice_mass_gm2 > 0.05 and time_to_ice_min is None:
+                time_to_ice_min = t_min
+        else:
+            # Acima de 0°C o gelo derrete / acumula orvalho líquido
+            if ice_mass_gm2 > 0.0:
+                liquid_mass_gm2 += ice_mass_gm2
+                ice_mass_gm2 = 0.0
+            liquid_mass_gm2 = max(0.0, liquid_mass_gm2 + m_flux * 1000.0 * dt)
+
+        T = T_new
+
+    x_mm = np.linspace(0.0, L_glass_mm, Nx)
+    T_steady_analytic = (
+        (h_in * T_in + (h_out * T_out - sky_cooling_W) * (1.0 + h_in * L / k_g))
+        / (h_in + h_out + h_in * h_out * L / k_g)
+    )
+
+    return {
+        "time_min": np.array(time_min_hist),
+        "T_out_surf": np.array(T_out_surf_hist),
+        "T_in_surf": np.array(T_in_surf_hist),
+        "T_mid": np.array(T_mid_hist),
+        "ice_thick_um": np.array(ice_thick_um_hist),
+        "ice_mass_gm2": np.array(ice_mass_hist),
+        "m_flux_gm2h": np.array(m_flux_hist),
+        "x_mm": x_mm,
+        "profiles": profiles_dict,
+        "time_to_ice_min": time_to_ice_min,
+        "T_frost_pt": T_frost_pt,
+        "h_out": h_out,
+        "h_m": h_m,
+        "dt": dt,
+        "T_steady_analytic": T_steady_analytic,
+    }
+
+# ==============================================================================
+# VISUALIZAÇÃO DO PARA-BRISAS (DIAGRAMA FÍSICO + ESTADO DE GELO)
+# ==============================================================================
+def build_windshield_schematic(T_out, T_in, T_s_out, T_s_in, ice_thick_um, RH_out, wind_ms):
+    """Cria uma visualização esquemática do carro/para-brisas e corte transversal 1D."""
+    fig = make_subplots(
+        rows=1, cols=2,
+        column_widths=[0.55, 0.45],
+        subplot_titles=(
+            "Vista Exterior do Para-Brisas (Cobertura de Gelo)",
+            "Corte Transversal 1D (Espessura do Vidro)"
+        )
+    )
+
+    # --- COLUNA 1: PARA-BRISAS FRONTAL DO CARRO ---
+    # Contorno trapezoidal do para-brisas
+    wx = [-1.0, 1.0, 0.78, -0.78, -1.0]
+    wy = [0.0, 0.0, 0.85, 0.85, 0.0]
+
+    # Cor dinâmica consoante a espessura de gelo (µm)
+    ice_ratio = min(1.0, ice_thick_um / 150.0)
+    if ice_thick_um < 0.2:
+        fill_color = "rgba(45, 110, 145, 0.45)"
+        status_label = "VIDRO LIMPO (SEM GELO)"
+        text_color = "#FFFFFF"
+    elif ice_thick_um < 40.0:
+        fill_color = f"rgba(190, 235, 255, {0.45 + 0.45 * ice_ratio:.2f})"
+        status_label = f"GEADA FINA ({ice_thick_um:.1f} µm)"
+        text_color = "#0B2545"
+    else:
+        fill_color = "rgba(235, 248, 255, 0.95)"
+        status_label = f"CAMADA DE GELO ({ice_thick_um:.1f} µm)"
+        text_color = "#0B2545"
+
+    fig.add_trace(
+        go.Scatter(
+            x=wx, y=wy, fill="toself",
+            fillcolor=fill_color,
+            line=dict(color="#1E293B", width=4),
+            name="Para-brisas",
+            hoverinfo="skip"
+        ),
+        row=1, col=1
+    )
+
+    # Adicionar cristais de gelo visuais se houver gelo formado
+    if ice_thick_um >= 0.2:
+        rng = np.random.default_rng(42)
+        n_crystals = int(min(180, max(15, ice_thick_um * 1.4)))
+        cy = rng.uniform(0.05, 0.80, n_crystals)
+        max_x_at_y = 1.0 - 0.22 * (cy / 0.85) - 0.06
+        cx = rng.uniform(-max_x_at_y, max_x_at_y)
+        fig.add_trace(
+            go.Scatter(
+                x=cx, y=cy, mode="markers",
+                marker=dict(symbol="asterisk", size=7, color="#38BDF8", line=dict(width=1, color="#FFFFFF")),
+                name="Cristais de Gelo",
+                hoverinfo="skip"
+            ),
+            row=1, col=1
+        )
+
+    # Escovas limpa-para-brisas
+    fig.add_trace(
+        go.Scatter(x=[-0.65, -0.05], y=[0.04, 0.14], mode="lines",
+                     line=dict(color="#0F172A", width=4), showlegend=False),
+        row=1, col=1
+    )
+    fig.add_trace(
+        go.Scatter(x=[0.05, 0.65], y=[0.04, 0.14], mode="lines",
+                     line=dict(color="#0F172A", width=4), showlegend=False),
+        row=1, col=1
+    )
+
+    fig.add_annotation(
+        x=0.0, y=0.46, text=f"<b>{status_label}</b><br>T_sup_ext = {T_s_out:.1f} °C",
+        showarrow=False, font=dict(size=14, color=text_color),
+        bgcolor="rgba(255,255,255,0.65)" if ice_thick_um >= 0.2 else "rgba(15,23,42,0.55)",
+        borderpad=6, row=1, col=1
+    )
+
+    fig.update_xaxes(visible=False, range=[-1.2, 1.2], row=1, col=1)
+    fig.update_yaxes(visible=False, range=[-0.12, 1.0], row=1, col=1)
+
+    # --- COLUNA 2: CORTE 1D DO VIDRO (x = 0 a x = L) ---
+    # Bloco do vidro
+    fig.add_shape(
+        type="rect", x0=0.0, y0=0.1, x1=1.0, y1=0.9,
+        fillcolor="rgba(148, 210, 230, 0.55)", line=dict(color="#0284C7", width=2),
+        row=1, col=2
+    )
+    # Camada de gelo na face exterior (x > 1.0)
+    ice_visual_w = min(0.35, (ice_thick_um / 150.0) * 0.35)
+    if ice_visual_w > 0.005:
+        fig.add_shape(
+            type="rect", x0=1.0, y0=0.1, x1=1.0 + ice_visual_w, y1=0.9,
+            fillcolor="rgba(224, 242, 254, 0.95)", line=dict(color="#38BDF8", width=2),
+            row=1, col=2
+        )
+
+    fig.add_annotation(
+        x=-0.38, y=0.5,
+        text=f"<b>HABITÁCULO</b><br>T_in = {T_in:.1f} °C<br>T_sup = {T_s_in:.1f} °C",
+        showarrow=False, font=dict(size=11, color="#DC2626"), row=1, col=2
+    )
+    fig.add_annotation(
+        x=0.5, y=0.5,
+        text="<b>VIDRO 1D</b><br>(x = 0 → L)",
+        showarrow=False, font=dict(size=12, color="#0F172A"), row=1, col=2
+    )
+    fig.add_annotation(
+        x=1.52, y=0.5,
+        text=f"<b>EXTERIOR</b><br>T_out = {T_out:.1f} °C<br>RH = {RH_out:.0f}%<br>Vento = {wind_ms:.1f} m/s",
+        showarrow=False, font=dict(size=11, color="#1D4ED8"), row=1, col=2
+    )
+
+    fig.update_xaxes(visible=False, range=[-0.85, 2.05], row=1, col=2)
+    fig.update_yaxes(visible=False, range=[0.0, 1.0], row=1, col=2)
+
+    fig.update_layout(height=340, margin=dict(l=10, r=10, t=40, b=10), showlegend=False)
+    return fig
+
+# ==============================================================================
+# BARRA LATERAL: CENÁRIOS PRÉ-DEFINIDOS + VARIÁVEIS DE CONTROLO (COM UNIDADES)
+# ==============================================================================
+st.sidebar.header("⚙️ Parâmetros da Simulação")
+
+preset = st.sidebar.selectbox(
+    "Cenários Prontos a Correr (Casos de Estudo):",
+    [
+        "Baseline: Noite Fria e Húmida (-2 °C, 90% RH)",
+        "Variação 1: Céu Limpo + Arrefecimento Radiativo (+1 °C, 92% RH)",
+        "Variação 2: Noite Seca e Ventosa (-3 °C, 45% RH, 4 m/s)",
+        "Variação 3: Desembaciador / Aquecimento Ligado (-2 °C, Tin = 20 °C)",
+        "Personalizado (Ajustar Manualmente)"
+    ]
+)
+
+# Valores padrão conforme o cenário escolhido
+defaults = {
+    "Baseline: Noite Fria e Húmida (-2 °C, 90% RH)": (-2.0, 90.0, 1.5, 4.0, 8.0, 8.0, 5.0, 45.0, 120.0),
+    "Variação 1: Céu Limpo + Arrefecimento Radiativo (+1 °C, 92% RH)": (1.0, 92.0, 0.8, 5.0, 8.0, 8.0, 5.0, 85.0, 120.0),
+    "Variação 2: Noite Seca e Ventosa (-3 °C, 45% RH, 4 m/s)": (-3.0, 45.0, 4.0, 4.0, 8.0, 8.0, 5.0, 35.0, 120.0),
+    "Variação 3: Desembaciador / Aquecimento Ligado (-2 °C, Tin = 20 °C)": (-2.0, 90.0, 1.5, 20.0, 35.0, 4.0, 5.0, 45.0, 60.0),
+    "Personalizado (Ajustar Manualmente)": (-2.0, 90.0, 1.5, 5.0, 8.0, 10.0, 5.0, 50.0, 120.0),
+}[preset]
+
+st.sidebar.subheader("1. Condições Exteriores")
+T_out = st.sidebar.slider("Temperatura exterior, T_out (°C)", -15.0, 10.0, defaults[0], 0.5)
+RH_out = st.sidebar.slider("Humidade relativa exterior, RH_out (%)", 20.0, 100.0, defaults[1], 1.0)
+wind_ms = st.sidebar.slider("Velocidade do vento, v_vento (m/s)", 0.0, 15.0, defaults[2], 0.5)
+sky_cooling = st.sidebar.slider("Perda radiativa noturna para o céu (W/m²)", 0.0, 110.0, defaults[7], 5.0)
+
+st.sidebar.subheader("2. Habitáculo e Para-Brisas")
+T_in = st.sidebar.slider("Temperatura no habitáculo, T_in (°C)", -5.0, 28.0, defaults[3], 0.5)
+h_in = st.sidebar.slider("Convecção interior, h_in (W/m²·K)", 5.0, 60.0, defaults[4], 1.0,
+                         help="~8 W/m²·K para carro estacionado desligado; ~35-50 W/m²·K com ventilação/desembaciador.")
+T_init = st.sidebar.slider("Temperatura inicial do vidro, T_0 (°C)", -5.0, 25.0, defaults[5], 0.5)
+L_glass_mm = st.sidebar.slider("Espessura do vidro, L (mm)", 3.0, 8.0, defaults[6], 0.5)
+
+st.sidebar.subheader("3. Malha Numérica e Tempo")
+duration_min = st.sidebar.slider("Duração da simulação (min)", 15.0, 360.0, defaults[8], 15.0)
+Nx = st.sidebar.slider("Número de nós espaciais, Nx (-)", 10, 60, 25, 5)
+
+# ==============================================================================
+# EXECUÇÃO DO MODELO E MÉTRICAS PRINCIPAIS
+# ==============================================================================
+res = run_windshield_simulation(
+    T_out=T_out,
+    RH_out=RH_out,
+    wind_ms=wind_ms,
+    T_in=T_in,
+    h_in=h_in,
+    T_init=T_init,
+    L_glass_mm=L_glass_mm,
+    sky_cooling_W=sky_cooling,
+    duration_min=duration_min,
+    Nx=Nx
+)
+
+final_ice_um = res["ice_thick_um"][-1]
+final_ice_gm2 = res["ice_mass_gm2"][-1]
+final_T_out_surf = res["T_out_surf"][-1]
+final_T_in_surf = res["T_in_surf"][-1]
+
+col1, col2, col3, col4 = st.columns(4)
+with col1:
+    if res["time_to_ice_min"] is not None:
+        st.metric("⏱️ Início de Formação de Gelo", f"{res['time_to_ice_min']:.1f} min")
+    else:
+        st.metric("⏱️ Início de Formação de Gelo", "Não forma gelo")
+
+with col2:
+    st.metric(
+        "🧊 Espessura Final de Gelo",
+        f"{final_ice_um:.1f} µm",
+        delta=f"{final_ice_gm2:.1f} g/m²"
+    )
+
+with col3:
+    st.metric(
+        "🌡️ Temp. Superfície Exterior",
+        f"{final_T_out_surf:.2f} °C",
+        delta=f"Ponto de Geada: {res['T_frost_pt']:.1f} °C",
+        delta_color="inverse"
+    )
+
+with col4:
+    st.metric(
+        "💨 Coef. Convecção Ext. (h_out)",
+        f"{res['h_out']:.1f} W/m²·K",
+        delta=f"h_m = {res['h_m']*1000:.2f} mm/s"
+    )
+
+# ==============================================================================
+# VISUALIZAÇÃO DO PARA-BRISAS (INTERATIVA NO INSTANTE SELECIONADO)
+# ==============================================================================
+st.subheader("🚗 Visualização do Estado do Para-Brisas")
+t_inspect = st.slider(
+    "Arraste a linha do tempo para inspecionar o para-brisas em qualquer instante (min):",
+    0.0, float(duration_min), float(duration_min), step=0.5
+)
+idx_inspect = int(np.argmin(np.abs(res["time_min"] - t_inspect)))
+
+fig_car = build_windshield_schematic(
+    T_out=T_out,
+    T_in=T_in,
+    T_s_out=res["T_out_surf"][idx_inspect],
+    T_s_in=res["T_in_surf"][idx_inspect],
+    ice_thick_um=res["ice_thick_um"][idx_inspect],
+    RH_out=RH_out,
+    wind_ms=wind_ms
+)
+st.plotly_chart(fig_car, use_container_width=True)
+
+# ==============================================================================
+# GRÁFICOS EM FUNÇÃO DO TEMPO E PERFIL ESPACIAL 1D
+# ==============================================================================
+st.subheader("📈 Evolução Temporal e Distribuição Espacial 1D")
+
+tab1, tab2, tab3 = st.tabs([
+    "1. Temperaturas e Espessura de Gelo vs. Tempo",
+    "2. Perfil Espacial T(x) no Vidro",
+    "3. Verificação Numérica e Dados"
+])
+
+with tab1:
+    fig_time = make_subplots(
+        rows=2, cols=1, shared_xaxes=True, vertical_spacing=0.10,
+        subplot_titles=(
+            "Evolução das Temperaturas no Para-Brisas (°C)",
+            "Acumulação de Gelo (µm) e Taxa de Deposição de Massa (g/m²·h)"
+        ),
+        specs=[[{"secondary_y": False}], [{"secondary_y": True}]]
+    )
+
+    # Subplot 1: Temperaturas
+    fig_time.add_trace(
+        go.Scatter(x=res["time_min"], y=res["T_out_surf"], name="T_sup_ext (x = L)",
+                   line=dict(color="#0284C7", width=3)),
+        row=1, col=1
+    )
+    fig_time.add_trace(
+        go.Scatter(x=res["time_min"], y=res["T_in_surf"], name="T_sup_int (x = 0)",
+                   line=dict(color="#DC2626", width=2.5)),
+        row=1, col=1
+    )
+    fig_time.add_hline(y=0.0, line_dash="dash", line_color="#475569",
+                       annotation_text="0 °C (Congelação)", row=1, col=1)
+    fig_time.add_hline(y=res["T_frost_pt"], line_dash="dot", line_color="#7C3AED",
+                       annotation_text=f"Ponto de Geada ({res['T_frost_pt']:.1f} °C)", row=1, col=1)
+
+    # Subplot 2: Gelo e Fluxo Mássico
+    fig_time.add_trace(
+        go.Scatter(x=res["time_min"], y=res["ice_thick_um"], name="Espessura de Gelo (µm)",
+                   fill="tozeroy", fillcolor="rgba(56, 189, 248, 0.25)",
+                   line=dict(color="#0369A1", width=3)),
+        row=2, col=1, secondary_y=False
+    )
+    fig_time.add_trace(
+        go.Scatter(x=res["time_min"], y=res["m_flux_gm2h"], name="Taxa Deposição (g/m²·h)",
+                   line=dict(color="#D97706", width=2, dash="dash")),
+        row=2, col=1, secondary_y=True
+    )
+
+    fig_time.update_yaxes(title_text="Temperatura (°C)", row=1, col=1)
+    fig_time.update_yaxes(title_text="Espessura Gelo (µm)", row=2, col=1, secondary_y=False)
+    fig_time.update_yaxes(title_text="Fluxo Massa (g/m²·h)", row=2, col=1, secondary_y=True)
+    fig_time.update_xaxes(title_text="Tempo (minutos)", row=2, col=1)
+    fig_time.update_layout(height=560, hovermode="x unified")
+    st.plotly_chart(fig_time, use_container_width=True)
+
+with tab2:
+    fig_space = go.Figure()
+    colors = ["#94A3B8", "#38BDF8", "#0284C7", "#1E3A8A"]
+    for i, (label, T_prof) in enumerate(res["profiles"].items()):
+        fig_space.add_trace(
+            go.Scatter(
+                x=res["x_mm"], y=T_prof, mode="lines+markers",
+                name=label, line=dict(width=3, color=colors[i % len(colors)])
+            )
+        )
+    fig_space.add_hline(y=0.0, line_dash="dash", line_color="#DC2626", annotation_text="0 °C")
+    fig_space.update_layout(
+        title="Perfil de Temperatura Através da Espessura do Vidro (x = 0 Habitáculo → x = L Exterior)",
+        xaxis_title="Posição no Vidro, x (mm)",
+        yaxis_title="Temperatura, T(x) (°C)",
+        height=420
+    )
+    st.plotly_chart(fig_space, use_container_width=True)
+
+with tab3:
+    st.markdown("### ✅ Verificação Numérica e Analítica (Requisito 3 do Enunciado)")
+    st.write(
+        f"""
+        * **Passo de tempo automático ($\Delta t$):** `{res['dt']:.4f} s` (garante estabilidade explícita $Fo(1 + Bi) \\le 0.45$ para $N_x = {Nx}$ nós).
+        * **Limite Analítico Estacionário (sem calor latente):** Para regime estacionário puro ($t \\to \\infty$), 
+          a temperatura analítica na face exterior é **$T_{{s,out,\\infty}} = {res['T_steady_analytic']:.2f}\\,^\\circ\\text{{C}}$** 
+          (comparar com o valor numérico final obtido: **{final_T_out_surf:.2f} °C**).
+        * **Condição Física de Geada:** Só ocorre deposição sólida quando $T_{{s,out}} < 0\\,^\\circ\\text{{C}}$ **e** $T_{{s,out}} < T_{{ponto\\,de\\,geada}}$ ({res['T_frost_pt']:.2f} °C).
+        """
+    )
+
+    df_export = pd.DataFrame({
+        "Tempo (min)": res["time_min"],
+        "T_sup_ext (°C)": res["T_out_surf"],
+        "T_sup_int (°C)": res["T_in_surf"],
+        "Espessura Gelo (µm)": res["ice_thick_um"],
+        "Massa Gelo (g/m²)": res["ice_mass_gm2"],
+        "Taxa Deposição (g/m²·h)": res["m_flux_gm2h"]
+    })
+    st.dataframe(df_export.head(15), use_container_width=True)
+    csv = df_export.to_csv(index=False).encode("utf-8")
+    st.download_button("📥 Exportar Resultados (CSV)", csv, "simulacao_parabrisas_1D.csv", "text/csv")
